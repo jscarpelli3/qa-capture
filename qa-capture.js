@@ -1,9 +1,10 @@
 (() => {
   "use strict";
 
-  const VERSION = "0.4.18";
+  const VERSION = "0.4.19";
   const SCHEMA = "qa-review/1";
   const INTEGRATION_NOTE_LIMIT = 25;
+  const CREDENTIAL_REFRESH_LEAD_MS = 30 * 60 * 1000;
   const GLOBAL_KEY = "__qaCapture";
   const sourceScript = document.currentScript;
   const projectKey = sourceScript?.dataset?.project || sourceScript?.dataset?.qaProject || "local";
@@ -390,6 +391,9 @@
   let editingNoteId = null;
   let editingReviewer = false;
   let availableDrafts = [];
+  let credentialRefreshTimer = null;
+  let credentialRefreshPromise = null;
+  cleanup.push(() => clearTimeout(credentialRefreshTimer));
   const mobileExportObserver = new MutationObserver(syncMobileExport);
   mobileExportObserver.observe(toolbarExport, { attributes:true, attributeFilter:["disabled"], childList:true, characterData:true, subtree:true });
   cleanup.push(() => mobileExportObserver.disconnect());
@@ -397,6 +401,7 @@
   updateWidgetPlacement();
   updateWidgetMode();
   updateWidgetHidden();
+  scheduleCredentialRefresh();
   renderScreenshotControls();
 
   async function handleWidgetClick(event) {
@@ -500,6 +505,8 @@
     if (hosted.reviewId && hosted.resumeToken && !canSubmitHostedReview()) void reconnectDraftSession();
     else void syncAllDraftNotes();
   });
+  on(window, "focus", () => { if (credentialsNeedRefresh()) void refreshHostedCredentials(); });
+  on(document, "visibilitychange", () => { if (!document.hidden && credentialsNeedRefresh()) void refreshHostedCredentials(); });
   on(window, "error", (event) => {
     state.errors.push({
       type: "error",
@@ -1734,6 +1741,7 @@
       resetSubmittedPassState();
       hosted.submitted = false;
       persistHostedSession();
+      scheduleCredentialRefresh();
       const toolbarButton = $("[data-action=export]");
       toolbarButton.disabled = false;
       toolbarButton.textContent = "Send QA";
@@ -1787,7 +1795,8 @@
   }
 
   async function startHostedReview(options = {}) {
-    const response = await fetch(`${hosted.apiBase}/api/v1/reviews`, { method:"POST", headers:{ "Content-Type":"application/json" }, body:JSON.stringify({
+    const requestedReviewId = hosted.reviewId;
+    const payload = {
       projectKey:hosted.projectKey,
       invitationToken:hosted.invitationToken,
       origin:location.origin,
@@ -1796,9 +1805,20 @@
       resumeToken:hosted.resumeToken || undefined,
       recoverByName:Boolean(options.recoverByName),
       recoverReviewId:options.recoverReviewId || undefined,
-    }) });
-    const result = await response.json();
-    if (!response.ok) throw new Error(result.error || "Could not start hosted review");
+    };
+    let result;
+    try {
+      result = await requestHostedReview(payload);
+    } catch (error) {
+      if (error.code !== "RESUME_INVALID" || !requestedReviewId || !hosted.invitationToken || options.allowRecovery === false) throw error;
+      result = await requestHostedReview({
+        projectKey:hosted.projectKey,
+        invitationToken:hosted.invitationToken,
+        origin:location.origin,
+        reviewerName:state.reviewer,
+        recoverReviewId:requestedReviewId,
+      });
+    }
     hosted.reviewId = result.reviewId;
     hosted.resumeToken = result.resumeToken || hosted.resumeToken;
     hosted.uploadToken = result.uploadToken;
@@ -1809,9 +1829,48 @@
     hosted.config = result.config;
     hosted.newInvitation = false;
     persistHostedSession();
+    scheduleCredentialRefresh();
     renderHostedIdentity();
     if (result.resumed && options.hydrate !== false) await hydrateHostedDraft();
     return result;
+  }
+
+  async function requestHostedReview(payload) {
+    const response = await fetch(`${hosted.apiBase}/api/v1/reviews`, { method:"POST", headers:{ "Content-Type":"application/json" }, body:JSON.stringify(payload) });
+    const result = await response.json();
+    if (response.ok) return result;
+    const error = new Error(result.error || "Could not start hosted review");
+    error.code = result.code || "HOSTED_REVIEW_FAILED";
+    throw error;
+  }
+
+  function credentialsNeedRefresh() {
+    if (hosted.submitted || !hosted.reviewId || !hosted.resumeToken || !hosted.invitationToken) return false;
+    if (!hosted.uploadToken || !hosted.uploadExpiresAt) return true;
+    return new Date(hosted.uploadExpiresAt).getTime() - Date.now() <= CREDENTIAL_REFRESH_LEAD_MS;
+  }
+
+  function scheduleCredentialRefresh() {
+    clearTimeout(credentialRefreshTimer);
+    credentialRefreshTimer = null;
+    if (hosted.submitted || !hosted.reviewId || !hosted.resumeToken || !hosted.invitationToken || !hosted.uploadExpiresAt) return;
+    const delay = Math.max(1000, new Date(hosted.uploadExpiresAt).getTime() - Date.now() - CREDENTIAL_REFRESH_LEAD_MS);
+    credentialRefreshTimer = setTimeout(() => void refreshHostedCredentials(), Math.min(delay, 2_147_000_000));
+  }
+
+  async function refreshHostedCredentials() {
+    if (credentialRefreshPromise) return credentialRefreshPromise;
+    if (hosted.submitted || !hosted.reviewId || !hosted.resumeToken || !hosted.invitationToken) return false;
+    setSyncStatus("syncing", "Refreshing connection…");
+    credentialRefreshPromise = startHostedReview({ hydrate:false }).then(() => {
+      setSyncStatus("saved", "Connected to QAWell");
+      return true;
+    }).catch((error) => {
+      console.warn("QAWELL could not refresh the hosted review credentials.", error);
+      setSyncStatus("waiting", "Reconnect needed");
+      return false;
+    }).finally(() => { credentialRefreshPromise = null; });
+    return credentialRefreshPromise;
   }
 
   function persistHostedSession() {
