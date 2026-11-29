@@ -2,6 +2,8 @@ import { createOpaqueToken, hashToken, tokenMatches } from "@/lib/tokens";
 import { createSupabaseAdminClient } from "@/lib/supabase/admin";
 import { getWidgetProject, widgetConfig } from "@/lib/widget-project";
 
+const UPLOAD_TOKEN_LIFETIME_MS = 12 * 60 * 60 * 1000;
+
 type StartReviewBody = {
   projectKey?: string;
   invitationToken?: string;
@@ -65,7 +67,7 @@ export async function POST(request: Request) {
       .eq("project_id", record.project.id)
       .eq("invitation_id", invitation.id)
       .maybeSingle();
-    if (!resumable?.resume_secret_hash || !tokenMatches(body.resumeToken, resumable.resume_secret_hash) || resumable.status !== "created") {
+    if (!resumable || resumable.status !== "created" || !await resumeTokenIsValid(admin, resumable.id, body.resumeToken, resumable.resume_secret_hash)) {
       return json({ error: "This saved review can no longer be resumed.", code: "RESUME_INVALID" }, 403, record.origin);
     }
     return refreshReview(admin, resumable.id, body.resumeToken, reviewerName, record, record.origin, true);
@@ -78,11 +80,10 @@ export async function POST(request: Request) {
       .eq("project_id", record.project.id)
       .eq("invitation_id", invitation.id)
       .eq("status", "created")
-      .gt("draft_revision", 0)
       .maybeSingle();
     if (!selectedDraft) return json({ error: "That unsubmitted QA session is no longer available." }, 404, record.origin);
     const resumeToken = createOpaqueToken();
-    const { error: resumeSecretError } = await admin.from("reviews").update({ resume_secret_hash: hashToken(resumeToken) }).eq("id", selectedDraft.id).eq("status", "created");
+    const { error: resumeSecretError } = await createResumeSession(admin, selectedDraft.id, resumeToken);
     if (resumeSecretError) return json({ error: "Could not reopen the selected QA session." }, 500, record.origin);
     return refreshReview(admin, selectedDraft.id, resumeToken, selectedDraft.reviewer_name, record, record.origin, true);
   }
@@ -100,7 +101,7 @@ export async function POST(request: Request) {
       .maybeSingle();
     if (namedDraft) {
       const resumeToken = createOpaqueToken();
-      const { error: resumeSecretError } = await admin.from("reviews").update({ resume_secret_hash: hashToken(resumeToken) }).eq("id", namedDraft.id).eq("status", "created");
+      const { error: resumeSecretError } = await createResumeSession(admin, namedDraft.id, resumeToken);
       if (resumeSecretError) return json({ error: "Could not recover the saved review." }, 500, record.origin);
       return refreshReview(admin, namedDraft.id, resumeToken, reviewerName, record, record.origin, true);
     }
@@ -110,7 +111,7 @@ export async function POST(request: Request) {
     const { data: activeReview } = await admin.from("reviews").select("id").eq("invitation_id", invitation.id).eq("status", "created").order("created_at", { ascending: false }).limit(1).maybeSingle();
     if (activeReview) {
       const resumeToken = createOpaqueToken();
-      const { error: resumeSecretError } = await admin.from("reviews").update({ resume_secret_hash: hashToken(resumeToken) }).eq("id", activeReview.id).eq("status", "created");
+      const { error: resumeSecretError } = await createResumeSession(admin, activeReview.id, resumeToken);
       if (resumeSecretError) return json({ error: "Could not reconnect this review." }, 500, record.origin);
       return refreshReview(admin, activeReview.id, resumeToken, reviewerName, record, record.origin, true);
     }
@@ -127,7 +128,7 @@ export async function POST(request: Request) {
 
   const uploadToken = createOpaqueToken();
   const resumeToken = createOpaqueToken();
-  const uploadExpiresAt = new Date(Date.now() + 60 * 60 * 1000).toISOString();
+  const uploadExpiresAt = new Date(Date.now() + UPLOAD_TOKEN_LIFETIME_MS).toISOString();
   const { data: review, error } = await admin.from("reviews").insert({
     project_id: record.project.id,
     invitation_id: invitation.id,
@@ -143,6 +144,12 @@ export async function POST(request: Request) {
     if (!isShared) await admin.from("invitations").update({ status: invitation.status }).eq("id", invitation.id).eq("status", "started");
     return json({ error: "Could not start this review." }, 500, record.origin);
   }
+  const { error: resumeSessionError } = await createResumeSession(admin, review.id, resumeToken);
+  if (resumeSessionError) {
+    await admin.from("reviews").delete().eq("id", review.id).eq("status", "created");
+    if (!isShared) await admin.from("invitations").update({ status: invitation.status }).eq("id", invitation.id).eq("status", "started");
+    return json({ error: "Could not create a durable review session." }, 500, record.origin);
+  }
   return json({ reviewId: review.id, uploadToken, uploadExpiresAt, resumeToken, maxArchiveBytes: 4 * 1024 * 1024, reviewerName, config: widgetConfig(record), resumed: false, draftRevision: 0 }, 201, record.origin);
 }
 
@@ -156,7 +163,7 @@ async function refreshReview(
   resumed: boolean,
 ) {
   const uploadToken = createOpaqueToken();
-  const uploadExpiresAt = new Date(Date.now() + 60 * 60 * 1000).toISOString();
+  const uploadExpiresAt = new Date(Date.now() + UPLOAD_TOKEN_LIFETIME_MS).toISOString();
   const { data: refreshed, error } = await admin.from("reviews").update({
     package_nonce_hash: hashToken(uploadToken),
     package_nonce_consumed_at: null,
@@ -165,6 +172,28 @@ async function refreshReview(
   }).eq("id", reviewId).eq("status", "created").select("id,draft_revision,draft_updated_at").maybeSingle();
   if (error || !refreshed) return json({ error: "Could not reconnect this review." }, 500, origin);
   return json({ reviewId, uploadToken, uploadExpiresAt, resumeToken, maxArchiveBytes: 4 * 1024 * 1024, reviewerName, config: widgetConfig(record), resumed, draftRevision: refreshed.draft_revision, draftUpdatedAt: refreshed.draft_updated_at }, 200, origin);
+}
+
+async function createResumeSession(admin: ReturnType<typeof createSupabaseAdminClient>, reviewId: string, resumeToken: string) {
+  return admin.from("review_resume_sessions").insert({ review_id: reviewId, secret_hash: hashToken(resumeToken) });
+}
+
+async function resumeTokenIsValid(
+  admin: ReturnType<typeof createSupabaseAdminClient>,
+  reviewId: string,
+  resumeToken: string,
+  legacyHash: string | null,
+) {
+  if (legacyHash && tokenMatches(resumeToken, legacyHash)) return true;
+  const secretHash = hashToken(resumeToken);
+  const { data: session, error } = await admin.from("review_resume_sessions")
+    .select("id")
+    .eq("review_id", reviewId)
+    .eq("secret_hash", secretHash)
+    .maybeSingle();
+  if (error || !session) return false;
+  await admin.from("review_resume_sessions").update({ last_used_at: new Date().toISOString() }).eq("id", session.id);
+  return true;
 }
 
 function cleanReviewerName(value: unknown) {
