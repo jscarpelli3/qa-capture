@@ -1,7 +1,7 @@
 (() => {
   "use strict";
 
-  const VERSION = "0.4.19";
+  const VERSION = "0.4.20";
   const SCHEMA = "qa-review/1";
   const INTEGRATION_NOTE_LIMIT = 25;
   const CREDENTIAL_REFRESH_LEAD_MS = 30 * 60 * 1000;
@@ -1691,9 +1691,12 @@
       toolbarButton.textContent = integrated ? "Sent" : "Downloaded";
       if (!integrated) openPanel(null);
       else {
+        $("[data-finish-heading]").textContent = "QA received";
+        setFinishStatus(`${state.notes.length} ${state.notes.length === 1 ? "note is" : "notes are"} saved safely in QAWell. Delivery to ${hostedDestination()} continues in the background; you can close this page.`, "success");
         confirmButton.hidden = true;
+        confirmButton.textContent = "Received";
         $("[data-action=cancel-finish]").textContent = "Close";
-        await startFreshHostedPass({ preserveFinish:true });
+        void startFreshHostedPass({ preserveFinish:true });
       }
     } catch (error) {
       setFinishStatus(`${safeString(error)}. Your notes are still here; download a recovery ZIP before leaving this page.`, "error");
