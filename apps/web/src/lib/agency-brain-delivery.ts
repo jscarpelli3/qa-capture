@@ -165,37 +165,54 @@ function findExistingTicket(tickets: ExternalTicket[], reviewId?: string, noteId
 
 function ticketTitle(note: ReviewNote) {
   const prefix = note.kind && note.kind !== "note" ? `[${String(note.kind).toUpperCase()}] ` : "";
-  return `${prefix}${String(note.text || "QA note").replace(/\s+/g, " ").trim()}`.slice(0, 500);
+  const firstLine = String(note.text || "QA note").split(/\r?\n/).map((line) => line.trim()).find(Boolean) || "QA note";
+  const summary = firstLine.replace(/\s+/g, " ");
+  return `${prefix}${summary}`.slice(0, 180);
 }
 
 function ticketDescription(note: ReviewNote, reviewId?: string) {
   const anchor = safeHttpUrl(note.target?.anchor?.url);
-  const styles = note.target?.styles || {};
+  const page = safeHttpUrl(note.page?.url) || note.page?.path || "Unknown page";
+  const elementLabel = readableElementLabel(note);
+  const kind = note.kind && note.kind !== "note" ? String(note.kind).toUpperCase() : "GENERAL NOTE";
+  const capturedAt = readableDate(note.createdAt);
+  const consoleCount = note.diagnostics?.consoleErrors?.length || 0;
+  const requestCount = note.diagnostics?.failedRequests?.length || 0;
   const lines = [
-    "QAWELL QA NOTE",
-    "",
     "FEEDBACK",
     String(note.text || ""),
     "",
-    "LOCATION",
-    `Page: ${safeHttpUrl(note.page?.url) || note.page?.path || "Unknown"}`,
-    anchor ? `Closest link (${note.target?.anchor?.precision || "page"}): ${anchor}` : "",
-    `Viewport: ${note.viewport?.width || "?"} × ${note.viewport?.height || "?"}`,
+    "WHERE",
+    `• Page: ${page}`,
+    `• Selected element: ${elementLabel}`,
+    anchor ? `• Closest link: ${anchor}` : "",
     "",
-    "SELECTED ELEMENT",
-    `Selector: ${note.target?.selector || "Unknown"}`,
-    note.target?.xpath ? `XPath: ${note.target.xpath}` : "",
-    note.target?.tag ? `Tag: ${note.target.tag}` : "",
+    "REVIEW CONTEXT",
+    `• Type: ${kind}`,
+    capturedAt ? `• Captured: ${capturedAt}` : "",
+    `• Viewport: ${note.viewport?.width || "?"} × ${note.viewport?.height || "?"}`,
+    "",
+    "TECHNICAL DETAILS",
+    `• Selector: ${note.target?.selector || "Unavailable"}`,
+    note.target?.xpath ? `• XPath: ${note.target.xpath}` : "",
+    consoleCount || requestCount ? `• Diagnostics: ${consoleCount} console ${consoleCount === 1 ? "error" : "errors"}; ${requestCount} failed ${requestCount === 1 ? "request" : "requests"}` : "• Diagnostics: No captured errors or failed requests",
   ].filter(Boolean);
-  if (note.target?.text) lines.push(`Text: ${String(note.target.text).slice(0, 500)}`);
-  const styleSummary = ["display", "position", "font-family", "font-size", "font-weight", "line-height", "color", "background-color", "margin", "padding", "width", "height"]
-    .filter((name) => styles[name]).map((name) => `${name}: ${styles[name]}`);
-  if (styleSummary.length) lines.push("", "RELEVANT COMPUTED STYLES", ...styleSummary);
-  const consoleCount = note.diagnostics?.consoleErrors?.length || 0;
-  const requestCount = note.diagnostics?.failedRequests?.length || 0;
-  if (consoleCount || requestCount) lines.push("", "DIAGNOSTICS", `${consoleCount} console errors · ${requestCount} failed requests`);
-  if (reviewId && note.id) lines.push("", "REFERENCE", `Review: ${reviewId}`, `Note: ${note.id}`);
+  if (reviewId && note.id) lines.push("", "QAWELL REFERENCE", `Review: ${reviewId}`, `Note: ${note.id}`);
   return lines.join("\n").slice(0, 10_000);
+}
+
+function readableElementLabel(note: ReviewNote) {
+  const tag = String(note.target?.tag || "element").toLowerCase();
+  const text = String(note.target?.text || "").replace(/\s+/g, " ").trim();
+  if (!text) return `<${tag}>`;
+  return `<${tag}> “${text.slice(0, 240)}${text.length > 240 ? "…" : ""}”`;
+}
+
+function readableDate(value: string | undefined) {
+  if (!value) return null;
+  const date = new Date(value);
+  if (!Number.isFinite(date.getTime())) return null;
+  return date.toISOString().replace("T", " ").replace(/\.\d{3}Z$/, " UTC");
 }
 
 function safeHttpUrl(value: unknown) {
