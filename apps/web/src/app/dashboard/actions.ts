@@ -9,6 +9,7 @@ import { decryptCredential, encryptCredential } from "@/lib/integration-credenti
 import { createSupabaseAdminClient } from "@/lib/supabase/admin";
 import { validateReachableSiteUrl } from "@/lib/site-url";
 import { assertSiteMode } from "@/lib/project-site";
+import { finalizeDurableDraft } from "@/lib/finalize-durable-draft";
 
 const projectSchema = z.object({
   organization: z.string().trim().min(1).max(160),
@@ -186,4 +187,23 @@ export async function verifyProjectOrigin(projectId: string) {
   const { error } = await admin.from("project_origins").update({ verified_at: new Date().toISOString() }).eq("id", originRecord.id).eq("project_id", project.id);
   if (error) redirect(`/dashboard/projects/${projectId}?error=The+site+responded+but+QAWELL+could+not+save+verification`);
   redirect(`/dashboard/projects/${projectId}?updated=origin`);
+}
+
+export async function submitSavedReview(projectId: string, reviewId: string) {
+  const { supabase } = await requireProject(projectId);
+  const { data: review } = await supabase.from("reviews")
+    .select("id")
+    .eq("id", reviewId)
+    .eq("project_id", projectId)
+    .eq("status", "created")
+    .gt("draft_revision", 0)
+    .maybeSingle();
+  if (!review) redirect(`/dashboard/projects/${projectId}?error=That+saved+QA+session+is+no+longer+available`);
+  try {
+    await finalizeDurableDraft(review.id);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "The saved QA session could not be submitted.";
+    redirect(`/dashboard/projects/${projectId}?error=${encodeURIComponent(message)}`);
+  }
+  redirect(`/dashboard/projects/${projectId}?submitted=saved-review`);
 }
