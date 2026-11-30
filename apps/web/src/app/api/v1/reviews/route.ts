@@ -1,6 +1,7 @@
-import { createOpaqueToken, hashToken, tokenMatches } from "@/lib/tokens";
+import { createOpaqueToken, hashToken } from "@/lib/tokens";
 import { createSupabaseAdminClient } from "@/lib/supabase/admin";
 import { getWidgetProject, widgetConfig } from "@/lib/widget-project";
+import { createResumeSession, resumeTokenIsValid } from "@/lib/review-resume-sessions";
 
 const UPLOAD_TOKEN_LIFETIME_MS = 12 * 60 * 60 * 1000;
 
@@ -75,13 +76,16 @@ export async function POST(request: Request) {
 
   if (body.recoverReviewId) {
     const { data: selectedDraft } = await admin.from("reviews")
-      .select("id,reviewer_name")
+      .select("id,reviewer_name,status")
       .eq("id", body.recoverReviewId)
       .eq("project_id", record.project.id)
       .eq("invitation_id", invitation.id)
-      .eq("status", "created")
       .maybeSingle();
     if (!selectedDraft) return json({ error: "That unsubmitted QA session is no longer available." }, 404, record.origin);
+    if (["approved", "queued", "delivering", "delivered", "delivery_failed"].includes(selectedDraft.status)) {
+      return json({ error:"This QA pass was already received.", code:"REVIEW_FINALIZED", status:selectedDraft.status }, 409, record.origin);
+    }
+    if (selectedDraft.status !== "created") return json({ error:"That unsubmitted QA session is no longer available." }, 404, record.origin);
     const resumeToken = createOpaqueToken();
     const { error: resumeSecretError } = await createResumeSession(admin, selectedDraft.id, resumeToken);
     if (resumeSecretError) return json({ error: "Could not reopen the selected QA session." }, 500, record.origin);
@@ -172,28 +176,6 @@ async function refreshReview(
   }).eq("id", reviewId).eq("status", "created").select("id,draft_revision,draft_updated_at").maybeSingle();
   if (error || !refreshed) return json({ error: "Could not reconnect this review." }, 500, origin);
   return json({ reviewId, uploadToken, uploadExpiresAt, resumeToken, maxArchiveBytes: 4 * 1024 * 1024, reviewerName, config: widgetConfig(record), resumed, draftRevision: refreshed.draft_revision, draftUpdatedAt: refreshed.draft_updated_at }, 200, origin);
-}
-
-async function createResumeSession(admin: ReturnType<typeof createSupabaseAdminClient>, reviewId: string, resumeToken: string) {
-  return admin.from("review_resume_sessions").insert({ review_id: reviewId, secret_hash: hashToken(resumeToken) });
-}
-
-async function resumeTokenIsValid(
-  admin: ReturnType<typeof createSupabaseAdminClient>,
-  reviewId: string,
-  resumeToken: string,
-  legacyHash: string | null,
-) {
-  if (legacyHash && tokenMatches(resumeToken, legacyHash)) return true;
-  const secretHash = hashToken(resumeToken);
-  const { data: session, error } = await admin.from("review_resume_sessions")
-    .select("id")
-    .eq("review_id", reviewId)
-    .eq("secret_hash", secretHash)
-    .maybeSingle();
-  if (error || !session) return false;
-  await admin.from("review_resume_sessions").update({ last_used_at: new Date().toISOString() }).eq("id", session.id);
-  return true;
 }
 
 function cleanReviewerName(value: unknown) {

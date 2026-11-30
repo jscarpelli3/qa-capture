@@ -15,6 +15,7 @@ export async function POST(request: Request, { params }: RouteContext<"/api/v1/r
   if (length > MAX_ARCHIVE_BYTES) return json({ error: "Archive exceeds the 4 MiB limit." }, 413, origin);
   const admin = createSupabaseAdminClient();
   const { data: review } = await admin.from("reviews").select("id,project_id,package_nonce_hash,package_nonce_consumed_at,upload_expires_at,status").eq("id", reviewId).maybeSingle();
+  if (review && ["approved", "queued", "delivering", "delivered", "delivery_failed"].includes(review.status)) return json({ error:"This QA pass was already received.", code:"REVIEW_FINALIZED", status:review.status }, 409, origin);
   if (!review || review.package_nonce_hash !== hashToken(token) || review.package_nonce_consumed_at || new Date(review.upload_expires_at) <= new Date() || review.status !== "created") return json({ error: "Upload authorization is invalid or expired." }, 403, origin);
   if (!await projectAllowsRequestOrigin(review.project_id, origin)) return json({ error: "Upload origin is not authorized." }, 403, origin);
   const consumedAt = new Date().toISOString();

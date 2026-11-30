@@ -1,7 +1,7 @@
 import "server-only";
 import { createSupabaseAdminClient } from "@/lib/supabase/admin";
 import { projectAllowsRequestOrigin } from "@/lib/widget-project";
-import { tokenMatches } from "@/lib/tokens";
+import { resumeTokenIsValid } from "@/lib/review-resume-sessions";
 
 export const MAX_DRAFT_NOTES = 25;
 export const MAX_DRAFT_ASSET_BYTES = 2 * 1024 * 1024;
@@ -16,7 +16,7 @@ export async function authorizeDraftReview(request: Request, reviewId: string) {
     .select("id,project_id,invitation_id,reviewer_name,status,resume_secret_hash,draft_revision,draft_updated_at")
     .eq("id", reviewId)
     .maybeSingle();
-  if (error || !review?.resume_secret_hash || !tokenMatches(token, review.resume_secret_hash)) {
+  if (error || !review || !await resumeTokenIsValid(admin, reviewId, token, review.resume_secret_hash)) {
     return { error: draftJson({ error: "This review could not be resumed.", code: "RESUME_INVALID" }, 403, origin) };
   }
   if (review.status !== "created") {
