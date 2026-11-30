@@ -1,7 +1,7 @@
 (() => {
   "use strict";
 
-  const VERSION = "0.4.20";
+  const VERSION = "0.4.21";
   const SCHEMA = "qa-review/1";
   const INTEGRATION_NOTE_LIMIT = 25;
   const CREDENTIAL_REFRESH_LEAD_MS = 30 * 60 * 1000;
@@ -416,6 +416,12 @@
     }
     const action = origin.closest("[data-action]")?.dataset.action;
     if (!action) return;
+    const noteActions = new Set(["show-page", "return-to-note", "take-screenshot", "attach-screenshot", "close-screenshot-dialog", "hide-for-screenshot", "reselect", "cancel-note", "save-note", "remove-screenshot"]);
+    if (noteEditorIsActive() && !noteActions.has(action)) {
+      toast("Save or cancel this note first");
+      $("#note-text").focus({ preventScroll:true });
+      return;
+    }
     if (dockMoved && origin.closest(".toolbar")) { dockMoved = false; return; }
     if (action === "start") await startReview();
     if (action === "continue-draft") await continueDraft(origin.closest("[data-review-id]")?.dataset.reviewId, false);
@@ -507,6 +513,11 @@
   });
   on(window, "focus", () => { if (credentialsNeedRefresh()) void refreshHostedCredentials(); });
   on(document, "visibilitychange", () => { if (!document.hidden && credentialsNeedRefresh()) void refreshHostedCredentials(); });
+  on(window, "beforeunload", (event) => {
+    if (!noteEditorIsActive()) return;
+    event.preventDefault();
+    event.returnValue = "";
+  });
   on(window, "error", (event) => {
     state.errors.push({
       type: "error",
@@ -2252,12 +2263,22 @@
   }
 
   function openPanel(name) {
+    if (name !== "note" && noteEditorIsActive()) {
+      toast("Save or cancel this note first");
+      $("#note-text").focus({ preventScroll:true });
+      return false;
+    }
     if (name !== "note") stopWatchingTarget();
     for (const panel of root.querySelectorAll(".panel")) panel.classList.remove("open");
     if (name) $(`.panel.${name}`)?.classList.add("open");
     qa.dataset.sheet = String(Boolean(name) && name !== "mobile-well");
     syncHighlight();
     $("[data-action=well]").setAttribute("aria-expanded", name === "mobile-well" ? "true" : "false");
+    return true;
+  }
+
+  function noteEditorIsActive() {
+    return notePanel.classList.contains("open") && Boolean(pendingTarget || editingNoteId);
   }
 
   function openWell() {
