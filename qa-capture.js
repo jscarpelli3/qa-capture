@@ -1,7 +1,7 @@
 (() => {
   "use strict";
 
-  const VERSION = "0.4.21";
+  const VERSION = "0.4.22";
   const SCHEMA = "qa-review/1";
   const INTEGRATION_NOTE_LIMIT = 25;
   const CREDENTIAL_REFRESH_LEAD_MS = 30 * 60 * 1000;
@@ -584,6 +584,7 @@
       persistSession();
       toast(wasEditing ? "Reviewer name saved" : "Review ready — use Add note when you are ready");
     } catch (error) {
+      if (error.code === "REVIEW_FINALIZED") { renderFinalizedReview(error); return; }
       setSyncStatus("waiting", "Reconnect needed");
       if (hosted.invitationToken) toolbarExport.textContent = "Reconnect QA";
       toast(`${wasEditing ? "Name saved" : "Review opened"} — QA connection needs attention`);
@@ -1633,10 +1634,13 @@
       toast("QA reconnected");
       return finishReview();
     } catch (error) {
-      renderDisconnectedReview(safeString(error));
+      if (error.code === "REVIEW_FINALIZED") renderFinalizedReview(error);
+      else renderDisconnectedReview(safeString(error));
     } finally {
-      toolbarButton.disabled = false;
-      if (!canSubmitHostedReview()) toolbarButton.textContent = "Reconnect QA";
+      if (!hosted.submitted) {
+        toolbarButton.disabled = false;
+        if (!canSubmitHostedReview()) toolbarButton.textContent = "Reconnect QA";
+      }
     }
   }
 
@@ -1658,6 +1662,31 @@
     openPanel("finish");
   }
 
+  function renderFinalizedReview(error) {
+    hosted.uploadToken = null;
+    hosted.uploadExpiresAt = null;
+    hosted.resumeToken = null;
+    hosted.submitted = true;
+    sessionStorage.removeItem(HOSTED_KEY);
+    localStorage.removeItem(HOSTED_RECOVERY_KEY);
+    const needsAttention = error.status === "delivery_failed";
+    $("[data-finish-heading]").textContent = "QA already received";
+    $("[data-finish-count]").textContent = `${state.notes.length} ${state.notes.length === 1 ? "note" : "notes"}`;
+    $("[data-finish-destination]").textContent = needsAttention
+      ? "QAWell retained this pass. Its Agency Brain delivery needs owner attention."
+      : `QAWell already received this pass${hostedDestination() ? ` for ${hostedDestination()}` : ""}. It does not need to be sent again.`;
+    setFinishStatus(needsAttention ? "Your work is safe in QAWell; the project owner can retry delivery." : "This review was successfully recorded. You can close this page or start another QA pass.", needsAttention ? "error" : "success");
+    $("[data-action=recovery-download]").hidden = true;
+    $("[data-action=confirm-submit]").hidden = true;
+    $("[data-action=new-pass]").hidden = false;
+    $("[data-action=cancel-finish]").hidden = false;
+    $("[data-action=cancel-finish]").textContent = "Close";
+    const toolbarButton = $("[data-action=export]");
+    toolbarButton.textContent = "Sent";
+    toolbarButton.disabled = true;
+    openPanel("finish");
+  }
+
   async function submitHostedReview() {
     const blob = buildArchive();
     const integrated = hosted.config?.delivery?.mode === "integration";
@@ -1676,7 +1705,13 @@
     setFinishStatus(integrated ? "Packaging and securely sending your notes…" : "Checking and preparing your ZIP…");
     try {
       const response = await fetch(`${hosted.apiBase}/api/v1/reviews/${hosted.reviewId}/archive`, { method:"POST", headers:{ "Content-Type":"application/zip", Authorization:`Bearer ${hosted.uploadToken}` }, body:blob });
-      if (!response.ok) { const failure = await response.json().catch(() => ({})); throw new Error(failure.error || "QAWELL could not finish this review"); }
+      if (!response.ok) {
+        const failure = await response.json().catch(() => ({}));
+        const submissionError = new Error(failure.error || "QAWELL could not finish this review");
+        submissionError.code = failure.code || "SUBMISSION_FAILED";
+        submissionError.status = failure.status || null;
+        throw submissionError;
+      }
       if (response.headers.get("content-type")?.includes("application/zip")) {
         downloadBlob(await response.blob(), response.headers.get("content-disposition")?.match(/filename="([^"]+)"/)?.[1]);
         toast("Review recorded — ZIP downloaded");
@@ -1710,6 +1745,7 @@
         void startFreshHostedPass({ preserveFinish:true });
       }
     } catch (error) {
+      if (error.code === "REVIEW_FINALIZED") { renderFinalizedReview(error); return; }
       setFinishStatus(`${safeString(error)}. Your notes are still here; download a recovery ZIP before leaving this page.`, "error");
       $("[data-action=recovery-download]").hidden = false;
       $("[data-action=cancel-finish]").hidden = false;
@@ -1855,6 +1891,7 @@
     if (response.ok) return result;
     const error = new Error(result.error || "Could not start hosted review");
     error.code = result.code || "HOSTED_REVIEW_FAILED";
+    error.status = result.status || null;
     throw error;
   }
 
@@ -1880,6 +1917,7 @@
       setSyncStatus("saved", "Connected to QAWell");
       return true;
     }).catch((error) => {
+      if (error.code === "REVIEW_FINALIZED") { renderFinalizedReview(error); return true; }
       console.warn("QAWELL could not refresh the hosted review credentials.", error);
       setSyncStatus("waiting", "Reconnect needed");
       return false;
@@ -1934,6 +1972,7 @@
       toolbar.hidden = false;
       openPanel(null);
     } catch (error) {
+      if (error.code === "REVIEW_FINALIZED") { renderFinalizedReview(error); return; }
       console.warn("QAWELL could not reconnect the saved review.", error);
       setSyncStatus("waiting", "Reconnect needed");
     }
